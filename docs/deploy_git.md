@@ -309,7 +309,9 @@ echo "exit code: $?"
 ```
 
 Expected: `Snapshot web-1-... created`, a `FINAL_STATUS ... SUCCESS` line and exit code `0`. The
-Telegram message and the heartbeat arrive. The snapshot shows up in the provider's console.
+Telegram message and the heartbeat arrive. If the server has its own heartbeat, the Telegram
+message ends with ``Uptime Kuma: `up` reported``; ``push failed`` means the push URL is wrong or
+Uptime Kuma is unreachable. The snapshot shows up in the provider's console.
 
 ## 9. Install the systemd timer
 
@@ -381,6 +383,8 @@ In Uptime Kuma the monitor shows the message `OK: ... snapshots created in ...`.
 | Pause the daily runs | `sudo systemctl disable --now snapshots.timer` |
 | Resume | `sudo systemctl enable --now snapshots.timer` |
 | Add a server | create `configs/<name>.json`, `chmod 600` it, `venv/bin/python snapshots.py --dry-run -v` |
+| Did Uptime Kuma get the push? | last line of the server's Telegram message, or `grep "Heartbeat for" ~/python/snapshots/logs/snapshots.log \| tail` |
+| Was a busy server retried? | `grep "Server is busy" ~/python/snapshots/logs/snapshots.log` |
 
 The log file is rotated at 1 MB and keeps 2 old files, so it never uses more than 3 MB. To write
 nothing at all to the SD card, set `file_enabled = false` in `[LOGGING]`; the full log then goes to
@@ -409,6 +413,8 @@ git diff --stat ORIG_HEAD HEAD              # changed files
   defaults, so nothing breaks. To adopt a new option, compare the files and copy what you need:
   `diff snapshots.config.sample snapshots.config`
 - **Files in `deploy/` changed**: install the units again with `./deploy/install-systemd.sh`
+- **`requirements.txt` changed**: `pip install -r requirements.txt` above takes care of it. The
+  upper bounds (`<3`) keep it within the tested major versions.
 - `git pull --ff-only` refuses to merge if you changed tracked files yourself. Show them with
   `git status`, then keep a copy and reset them, e.g. `git stash`, pull again, `git stash pop`.
 

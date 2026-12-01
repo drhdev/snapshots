@@ -26,10 +26,13 @@ unattended on small hardware such as a Raspberry Pi 3.
 - **Safe retention**: old snapshots are only deleted after the new one is confirmed
 - **Manual snapshots are never touched**: only snapshots of the configured server that follow
   the script's naming scheme are managed
-- **Retries** for network problems, rate limits (HTTP 429) and server errors (5xx)
+- **Retries** for network problems, rate limits (HTTP 429) and server errors (5xx), plus one
+  retry after `busy_retry_delay` when the server is busy with another action (e.g. a backup)
 - **Notifications** via Telegram and webhooks, with templates per server or globally
-- **Heartbeat** to Uptime Kuma (or any push URL) for the whole run and optionally per server
-- **No secrets in logs or notifications**: tokens and webhook/heartbeat URLs are masked
+- **Heartbeat** to Uptime Kuma (or any push URL) for the whole run and optionally per server;
+  the server's Telegram message says whether Uptime Kuma got the push
+- **No secrets in logs or notifications**: tokens and webhook/heartbeat URLs are masked, also when
+  a service quotes only the token part of the URL
 - **Small, rarely written log file** to protect SD cards; file logging can be switched off
 - **Dry run** to check what would happen without changing anything
 - **Lock file** prevents two runs at the same time
@@ -42,9 +45,11 @@ For each server, one after another:
 
 1. List the existing snapshots of this server that were created by the script
 2. Create a new snapshot named `<name>-<YYYYmmddHHMMSS>` and wait until the provider reports it as done
+   (if the server is busy with another action: wait `busy_retry_delay` seconds and try once more)
 3. Only if the new snapshot is confirmed: delete the oldest snapshots so that
    `retain_last_snapshots` previous snapshots remain **in addition to** the new one
-4. Send Telegram/webhook notifications and the per-server heartbeat
+4. Send the per-server heartbeat, then the Telegram message (ending with the heartbeat outcome)
+   and the webhook
 
 After all servers, the global heartbeat reports `up` (all snapshots created) or `down`.
 
@@ -231,7 +236,9 @@ with `git pull`: [docs/deploy_git.md](docs/deploy_git.md).
 - `[LOGGING] file_enabled = false` writes nothing to disk and logs to stderr instead, e.g. into the
   journal when run by systemd
 - API tokens, Telegram bot tokens, webhook URLs and heartbeat URLs are masked as `***`, also in
-  error messages and in the error text sent with notifications
+  error messages and in the error text sent with notifications. Long path segments of these URLs
+  (16 characters or more, e.g. an Uptime Kuma push token or an n8n webhook ID) are masked on their
+  own, because some services quote them without the rest of the URL
 - Each server ends with one summary line, easy to search for:
 
 ```
@@ -255,7 +262,14 @@ venv/bin/python -m pytest
 ```
 
 The tests never contact a real API: all HTTP traffic goes to fake sessions, and any real
-request makes the test fail. No credentials are needed.
+request makes the test fail. No credentials are needed. Use made-up tokens in tests, never values
+from your own configs: the repository is public.
+
+GitHub Actions ([`.github/workflows/tests.yml`](.github/workflows/tests.yml)) runs the tests on
+every push to `main` and on pull requests, with Python 3.11 (Raspberry Pi OS Bookworm) and 3.13.
+
+Dependencies have an upper bound below the next major version (`requests<3`, `urllib3<3`,
+`pytest<10`), so `pip install -r requirements.txt` never pulls in a release with breaking changes.
 
 API references: [DigitalOcean API](https://docs.digitalocean.com/reference/api/api-reference/),
 [Hetzner Cloud API](https://docs.hetzner.cloud/),
