@@ -84,6 +84,10 @@ payload_failure =
 # or status=down (at least one failed, configuration error or crash) and a short
 # message. If the Pi or the script stops running, the push is missing and the
 # monitor goes down on its own. See README, section "Heartbeat with Uptime Kuma".
+#
+# Per-server monitors are not set here: put "heartbeat": {"enabled": true, "url": ...}
+# into each server's file in configs/, one push URL per server. Those pushes work even
+# when this section is disabled, and use timeout/retries/base_delay_between_retries below.
 [HEARTBEAT]
 enabled = false
 # Push URL from Uptime Kuma. Parameters copied along (?status=up&msg=OK&ping=) are

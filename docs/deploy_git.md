@@ -257,8 +257,21 @@ enter its URL in the server file:
 "heartbeat": { "enabled": true, "url": "https://uptime.example.com/api/push/Web1Token" }
 ```
 
-It reports `OK: web-1-20250101030012, 4 snapshots exist` or `FAILED: <reason>` for this server.
-The global monitor keeps reporting the run as a whole.
+It reports `OK: web-1-20250101030012, 4 snapshots exist` or `FAILED: <reason>` for this server,
+right after its snapshot is done. The global monitor keeps reporting the run as a whole; the
+per-server push also works when `[HEARTBEAT]` is disabled.
+
+- **One push URL per server.** Do not reuse a URL for a second server: the later push overwrites
+  the earlier one, so a failed snapshot can be hidden behind an *Up* from the other server.
+- The `.sample` files already contain `"heartbeat": {"enabled": false, ...}` with a placeholder URL.
+  Replace the URL and set `"enabled": true`, otherwise nothing is sent.
+- Name the monitors so you can tell them apart, e.g. `<pi-hostname> - web-1 daily snapshot`.
+
+Check which server reports to which monitor:
+
+```bash
+grep -H -A2 '"heartbeat"' configs/*.json
+```
 
 ## 8. Test by hand
 

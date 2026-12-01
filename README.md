@@ -173,8 +173,26 @@ After every run the script calls the push URL from `[HEARTBEAT]`:
 | Script did not run | nothing; Uptime Kuma marks the monitor down when the interval passes |
 
 `--dry-run` and a second instance blocked by the lock file send no heartbeat. The push URL can be
-pasted as copied from Uptime Kuma; the script replaces `status`, `msg` and `ping`. Optionally each
-server reports to its own monitor via `"heartbeat": {"url": ...}` in its JSON file.
+pasted as copied from Uptime Kuma; the script replaces `status`, `msg` and `ping`.
+
+### Per-server heartbeat
+
+Optionally each server reports to its own monitor. Create one push monitor per server and enter its
+URL in the server's JSON file:
+
+```json
+"heartbeat": { "enabled": true, "url": "https://uptime.example.com/api/push/Web1Token" }
+```
+
+The push is sent right after that server's snapshot is done, with `status=up` and
+`msg=OK: web-1-20250101030012, 4 snapshots exist`, or `status=down` and `msg=FAILED: <reason>`.
+It works independently of `[HEARTBEAT]`, which keeps reporting the run as a whole.
+
+- Give **every server its own push URL**. If two servers share one monitor, the second push
+  overwrites the first, so a failed snapshot can show up as *Up*.
+- The `.sample` files contain the block with `"enabled": false` and a placeholder URL. Paste the
+  real URL and set `"enabled": true`; placeholder URLs are ignored.
+- Use the same interval as for the global monitor (`90000` seconds for a daily run).
 
 How to create the push monitor and which interval to use:
 [docs/deploy_git.md, step 7](docs/deploy_git.md#7-uptime-kuma-push-monitor).
