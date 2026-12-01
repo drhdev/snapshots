@@ -101,6 +101,7 @@ class TestSettings:
         assert settings.log_to_file is True
         assert settings.heartbeat.enabled is False
         assert settings.snapshot_creation_timeout == 3600
+        assert settings.busy_retry_delay == 300
 
     def test_values_from_file(self, tmp_path):
         path = tmp_path / "snapshots.config"
@@ -305,6 +306,24 @@ class TestProviders:
         with pytest.raises(snapshots.ProviderError):
             snapshots.DigitalOceanProvider(make_server(), unauthorized).wait_for_action("7", 60, 0)
 
+    @pytest.mark.parametrize("provider_cls, status, text, busy", [
+        (snapshots.HetznerProvider, 423, '{"error": {"code": "locked", "message": "server is locked"}}', True),
+        (snapshots.HetznerProvider, 409, '{"error": {"code": "conflict"}}', True),
+        (snapshots.HetznerProvider, 422, '{"error": {"code": "invalid_input"}}', False),
+        (snapshots.DigitalOceanProvider, 422,
+         '{"id": "unprocessable_entity", "message": "Droplet already has a pending event."}', True),
+        (snapshots.DigitalOceanProvider, 422, '{"id": "unprocessable_entity", "message": "Name is invalid"}', False),
+        (snapshots.DigitalOceanProvider, 404, '{"id": "not_found"}', False),
+    ])
+    def test_busy_detection(self, provider_cls, status, text, busy):
+        server = make_server(provider="hetzner" if provider_cls is snapshots.HetznerProvider else "digitalocean")
+        path = "/servers/123/actions/create_image" if server.provider == "hetzner" else "/droplets/123/actions"
+        session = FakeSession({("POST", path): FakeResponse(status, text=text)})
+        provider = provider_cls(server, session)
+        with pytest.raises(snapshots.ProviderError) as error:
+            provider.create_snapshot("web-1-20250101060000")
+        assert provider.is_busy(error.value) is busy
+
     def test_create_without_action_id_fails(self):
         session = FakeSession({("POST", "/droplets/123/actions"): FakeResponse(json_data={})})
         with pytest.raises(snapshots.ProviderError):
@@ -339,10 +358,12 @@ class TestProviders:
 class FakeProvider:
     label = "Fake"
 
-    def __init__(self, existing, outcome="done", list_error=False):
+    def __init__(self, existing, outcome="done", list_error=False, busy_attempts=0):
         self.existing = existing
         self.outcome = outcome
         self.list_error = list_error
+        self.busy_attempts = busy_attempts  # how many create calls are rejected as "server busy"
+        self.create_calls = 0
         self.deleted = []
         self.created = []
 
@@ -353,10 +374,16 @@ class FakeProvider:
                [snap(f"new-{n}", n, 28) for n in self.created]
 
     def create_snapshot(self, name):
+        self.create_calls += 1
+        if self.create_calls <= self.busy_attempts:
+            raise snapshots.ProviderError("HTTP 423: locked", status_code=423)
         if self.outcome == "error":
             raise snapshots.ProviderError("HTTP 422: droplet is locked")
         self.created.append(name)
         return "action-1"
+
+    def is_busy(self, error):
+        return error.status_code == 423
 
     def wait_for_action(self, action_id, timeout, poll_interval):
         return self.outcome
@@ -374,10 +401,11 @@ class RecordingNotifier:
         self.results.append(result)
 
 
-def run_manager(provider, servers=None, dry_run=False):
+def run_manager(provider, servers=None, dry_run=False, **settings_kwargs):
     servers = servers or [make_server(retain=1)]
     notifier = RecordingNotifier()
-    manager = snapshots.SnapshotManager(make_settings(), servers, notifier, provider_factory=lambda s: provider)
+    manager = snapshots.SnapshotManager(make_settings(**settings_kwargs), servers, notifier,
+                                        provider_factory=lambda s: provider)
     return manager.run(dry_run=dry_run), notifier
 
 
@@ -399,6 +427,30 @@ class TestSnapshotManager:
         assert not result.success
         assert provider.deleted == []
         assert result.error
+
+    def test_busy_server_is_retried_once_after_delay(self, monkeypatch):
+        sleeps = []
+        monkeypatch.setattr("snapshots.time.sleep", sleeps.append)
+        provider = FakeProvider(list(self.existing), busy_attempts=1)
+        (result,), _ = run_manager(provider, busy_retry_delay=300)
+        assert result.success and provider.create_calls == 2
+        assert 300 in sleeps
+
+    def test_busy_server_fails_after_one_retry(self):
+        provider = FakeProvider(list(self.existing), busy_attempts=5)
+        (result,), _ = run_manager(provider, busy_retry_delay=300)
+        assert not result.success and provider.create_calls == 2
+        assert provider.deleted == [] and "locked" in result.error
+
+    def test_busy_retry_disabled_with_zero_delay(self):
+        provider = FakeProvider(list(self.existing), busy_attempts=1)
+        (result,), _ = run_manager(provider, busy_retry_delay=0)
+        assert not result.success and provider.create_calls == 1
+
+    def test_other_errors_are_not_retried(self):
+        provider = FakeProvider(list(self.existing), outcome="error")
+        (result,), _ = run_manager(provider, busy_retry_delay=300)
+        assert not result.success and provider.create_calls == 1
 
     def test_listing_failure_skips_retention_but_creates_snapshot(self):
         provider = FakeProvider(list(self.existing), list_error=True)
@@ -526,6 +578,37 @@ class TestHeartbeat:
         query = parse_qs(urlsplit(session.calls[0][1]).query)
         assert query["status"] == ["up"] and "web-1-20250101060000" in query["msg"][0]
 
+    def test_telegram_reports_delivered_heartbeat(self):
+        session = FakeSession({("GET", "/api/push/srv"): FakeResponse(200, {"ok": True}),
+                               ("POST", "/sendMessage"): FakeResponse(200, {"ok": True})})
+        server = make_server(heartbeat_url="https://kuma.test/api/push/srv",
+                             telegram=TelegramTarget("111:tok", "5", message_success="OK {server_name}"))
+        make_notifier(session).server_finished(ServerResult(server, True, snapshot_name="web-1-20250101060000"))
+        assert [c[0] for c in session.calls] == ["GET", "POST"]  # heartbeat first, then Telegram
+        assert session.calls[1][2]["data"]["text"] == "OK web-1\nUptime Kuma: `up` reported"
+
+    def test_telegram_reports_failed_heartbeat_push(self):
+        session = FakeSession({("GET", "/api/push/srv"): FakeResponse(404, {"ok": False, "msg": "Monitor not found"}),
+                               ("POST", "/sendMessage"): FakeResponse(200, {"ok": True})})
+        server = make_server(heartbeat_url="https://kuma.test/api/push/srv", telegram=TelegramTarget("111:tok", "5"))
+        make_notifier(session).server_finished(ServerResult(server, False, error="locked"))
+        text = session.calls[-1][2]["data"]["text"]
+        assert "FAILURE" in text and text.endswith("Uptime Kuma: push failed (`down` not delivered)")
+
+    def test_heartbeat_placeholder_in_template_is_not_duplicated(self):
+        session = FakeSession({("GET", "/api/push/srv"): FakeResponse(200, {"ok": True}),
+                               ("POST", "/sendMessage"): FakeResponse(200, {"ok": True})})
+        server = make_server(heartbeat_url="https://kuma.test/api/push/srv",
+                             telegram=TelegramTarget("111:tok", "5", message_success="{server_name} | Kuma: {heartbeat}"))
+        make_notifier(session).server_finished(ServerResult(server, True, snapshot_name="web-1-20250101060000"))
+        assert session.calls[1][2]["data"]["text"] == "web-1 | Kuma: `up` reported"
+
+    def test_telegram_without_heartbeat_has_no_kuma_line(self):
+        session = FakeSession({("POST", "/sendMessage"): FakeResponse(200, {"ok": True})})
+        server = make_server(telegram=TelegramTarget("111:tok", "5"))
+        make_notifier(session).server_finished(ServerResult(server, True, snapshot_name="web-1-20250101060000"))
+        assert "Uptime Kuma" not in session.calls[0][2]["data"]["text"]
+
 
 # ----------------------------------------------------------------------------
 # Secrets and logging
@@ -539,6 +622,22 @@ class TestRedaction:
         text = redactor.redact("token dop_v1_abcdefghijklmnop, url: /api/push/AbC123?status=up, "
                                "https://kuma.test/api/push/AbC123")
         assert "abcdefghijklmnop" not in text and "AbC123" not in text
+
+    def test_redacts_token_quoted_without_its_path(self):
+        # n8n names the webhook ID in its error body without the "/webhook/" prefix
+        redactor = snapshots.SecretRedactor()
+        redactor.add("https://n8n.test/webhook/11111111-2222-4333-8444-555555555555")
+        redactor.add("https://kuma.test/api/push/FakePushToken0123456789abcdefXYZ?status=up&msg=OK&ping=")
+        text = redactor.redact('HTTP 404 - {"message":"The requested webhook \\"POST 11111111-2222-4333-8444-555555555555\\" '
+                               'is not registered."} push token FakePushToken0123456789abcdefXYZ')
+        assert "11111111-2222" not in text and "FakePushToken" not in text
+
+    def test_short_path_words_are_not_masked(self):
+        redactor = snapshots.SecretRedactor()
+        redactor.add("https://n8n.test/webhook/11111111-2222-4333-8444-555555555555")
+        redactor.add("https://hooks.test/notify")
+        text = redactor.redact("webhook notify api push sendMessage")
+        assert text == "webhook notify api push sendMessage"
 
     def test_redacts_telegram_tokens_and_bearer_headers(self):
         text = snapshots.SecretRedactor().redact("url: /bot123456:AAH-secret_part/sendMessage, Authorization: Bearer xyz")

@@ -28,6 +28,10 @@ delay_between_servers = 20
 snapshot_creation_timeout = 3600
 # Seconds between two status checks while a snapshot is being created
 action_poll_interval = 15
+# If the provider rejects the snapshot because another action is running on the server
+# (Hetzner: HTTP 409/423, e.g. during a backup; DigitalOcean: 422 "pending event"), wait
+# this many seconds and try once more. 0 = no retry, the server counts as failed right away.
+busy_retry_delay = 300
 
 # ============================================================================
 # Logging

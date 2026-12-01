@@ -75,7 +75,13 @@ class SecretRedactor(logging.Filter):
     Removes registered secrets (API tokens, bot tokens, webhook and heartbeat URLs) from log
     records and notification texts. For URLs the path and query are registered as well, because
     HTTP error messages often contain only the path (e.g. "Max retries exceeded with url: /...").
+    Long path segments are registered on their own, because services quote the token without the
+    path (n8n: 'The requested webhook "POST 0df9ce23-..." is not registered').
     """
+
+    # Path segments at least this long are treated as tokens. Shorter ones ("api", "push",
+    # "webhook", "sendMessage") are ordinary words and must not be masked everywhere.
+    MIN_TOKEN_SEGMENT_LENGTH = 16
 
     PATTERNS = [
         (re.compile(r"bot\d+:[\w-]+"), "bot***"),
@@ -94,6 +100,9 @@ class SecretRedactor(logging.Filter):
             parts = urlsplit(secret)
             if len(parts.path) > 1:
                 self._secrets.add(parts.path)
+            for segment in parts.path.split("/"):
+                if len(segment) >= self.MIN_TOKEN_SEGMENT_LENGTH:
+                    self._secrets.add(segment)
             if parts.query:
                 self._secrets.add(parts.query)
 
@@ -126,7 +135,8 @@ REDACTOR = SecretRedactor()
 DEFAULT_SETTINGS = {
     "DIRECTORIES": {"configs_dir": "configs", "logs_dir": "logs"},
     "FILES": {"log_file": "snapshots.log", "lock_file": "snapshots.lock"},
-    "TIMING": {"delay_between_servers": "20", "snapshot_creation_timeout": "3600", "action_poll_interval": "15"},
+    "TIMING": {"delay_between_servers": "20", "snapshot_creation_timeout": "3600", "action_poll_interval": "15",
+               "busy_retry_delay": "300"},
     "LOGGING": {"file_enabled": "true", "level": "INFO", "max_bytes": "1048576", "backup_count": "2"},
     "TELEGRAM": {"enabled": "true", "bot_token": "", "chat_id": "", "timeout": "10", "retries": "3",
                  "base_delay_between_retries": "2", "message_success": "", "message_failure": ""},
@@ -178,6 +188,8 @@ class Settings:
     delay_between_servers: float = 20
     snapshot_creation_timeout: float = 3600
     action_poll_interval: float = 15
+    # Wait before the single retry when the provider rejects the snapshot because the server is busy (0 = no retry)
+    busy_retry_delay: float = 300
     log_to_file: bool = True
     log_level: int = logging.INFO
     log_max_bytes: int = 1048576
@@ -262,6 +274,7 @@ def load_settings(path: str = CONFIG_FILE) -> Settings:
             delay_between_servers=parser.getfloat("TIMING", "delay_between_servers"),
             snapshot_creation_timeout=parser.getfloat("TIMING", "snapshot_creation_timeout"),
             action_poll_interval=parser.getfloat("TIMING", "action_poll_interval"),
+            busy_retry_delay=max(0.0, parser.getfloat("TIMING", "busy_retry_delay")),
             log_to_file=parser.getboolean("LOGGING", "file_enabled"),
             log_level=log_level,
             log_max_bytes=parser.getint("LOGGING", "max_bytes"),
@@ -519,6 +532,10 @@ class CloudProvider:
     list_key = ""
     action_done = ""
     action_failed = ""
+    # A snapshot request rejected with one of these codes (and busy_text in the error, if set)
+    # means another action is running on the server; nothing was created, so a retry is safe.
+    busy_status_codes: frozenset = frozenset()
+    busy_text = ""
 
     def __init__(self, server: ServerConfig, session: Optional[requests.Session] = None):
         self.server = server
@@ -578,6 +595,10 @@ class CloudProvider:
             raise ProviderError(f"{self.label} did not return an action ID for the snapshot")
         return str(action_id)
 
+    def is_busy(self, error: ProviderError) -> bool:
+        """True if the snapshot request was rejected because another action is running on the server."""
+        return error.status_code in self.busy_status_codes and self.busy_text in str(error).lower()
+
     def wait_for_action(self, action_id: str, timeout: float, poll_interval: float) -> str:
         """Returns 'done', 'failed' or 'timeout'. Client errors (e.g. 401) abort immediately."""
         deadline = time.monotonic() + timeout
@@ -618,6 +639,9 @@ class DigitalOceanProvider(CloudProvider):
     list_key = "snapshots"
     action_done = "completed"
     action_failed = "errored"
+    # 422 is also used for validation errors, so only "Droplet already has a pending event." counts
+    busy_status_codes = frozenset({422})
+    busy_text = "pending event"
 
     def _parse_snapshot(self, item: dict) -> Snapshot:
         return Snapshot(id=str(item["id"]), name=item.get("name") or "",
@@ -641,6 +665,8 @@ class HetznerProvider(CloudProvider):
     list_key = "images"
     action_done = "success"
     action_failed = "error"
+    # 423 "locked": another action (e.g. a Hetzner backup) is running; 409 "conflict": resource changed meanwhile
+    busy_status_codes = frozenset({409, 423})
 
     def _parse_snapshot(self, item: dict) -> Snapshot:
         return Snapshot(id=str(item["id"]), name=item.get("description") or "",
@@ -692,6 +718,8 @@ def notification_context(result: ServerResult, hostname: str, timestamp: str) ->
         "hostname": hostname,
         "timestamp": timestamp,
         "error": REDACTOR.redact(result.error),
+        # Outcome of the per-server Uptime Kuma push, filled in by Notifier.server_finished
+        "heartbeat": "not configured",
     }
 
 
@@ -774,26 +802,43 @@ class Notifier:
         self.hostname = socket.gethostname()
 
     def server_finished(self, result: ServerResult):
-        """Telegram, webhook and per-server heartbeat. Never raises."""
+        """
+        Per-server heartbeat, Telegram and webhook. The heartbeat goes first so the Telegram message
+        can say whether Uptime Kuma got the push. Never raises.
+        """
         try:
             context = notification_context(result, self.hostname, datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
             server = result.server
+            if server.heartbeat_url:
+                context["heartbeat"] = self.server_heartbeat(result, context)
             if server.telegram:
                 template = server.telegram.message_success if result.success else server.telegram.message_failure
                 text = render_template(template, context) if template else default_telegram_message(context)
+                # Templates written before the {heartbeat} placeholder existed still get the line
+                if server.heartbeat_url and "{heartbeat}" not in (template or ""):
+                    text += f"\nUptime Kuma: {context['heartbeat']}"
                 self.send_telegram(server.telegram, text)
             if server.webhook:
                 template = server.webhook.payload_success if result.success else server.webhook.payload_failure
                 payload = render_template(template, context) if template else default_webhook_payload(result, context)
                 self.send_webhook(server.webhook.url, payload)
-            if server.heartbeat_url:
-                if result.success:
-                    message = f"OK: {result.snapshot_name}, {context['snapshot_info']}"
-                else:
-                    message = f"FAILED: {context['error'] or 'snapshot not created'}"
-                self.send_heartbeat(server.heartbeat_url, result.success, message, f"Heartbeat for '{server.name}'")
         except Exception:
             logger.exception(f"Sending notifications for '{result.server.name}' failed")
+
+    def server_heartbeat(self, result: ServerResult, context: Dict[str, str]) -> str:
+        """Push this server's result to its Uptime Kuma monitor and describe the outcome for Telegram."""
+        state = "up" if result.success else "down"
+        if result.success:
+            message = f"OK: {result.snapshot_name}, {context['snapshot_info']}"
+        else:
+            message = f"FAILED: {context['error'] or 'snapshot not created'}"
+        try:
+            delivered = self.send_heartbeat(result.server.heartbeat_url, result.success, message,
+                                            f"Heartbeat for '{result.server.name}'")
+        except Exception:
+            logger.exception(f"Sending heartbeat for '{result.server.name}' failed")
+            delivered = False
+        return f"`{state}` reported" if delivered else f"push failed (`{state}` not delivered)"
 
     def run_finished(self, up: bool, message: str):
         """Global heartbeat for the whole run. Never raises."""
@@ -867,7 +912,7 @@ class SnapshotManager:
         name = snapshot_name_for(server)
         logger.info(f"Creating snapshot {name}")
         try:
-            action_id = provider.create_snapshot(name)
+            action_id = self._create_snapshot(provider, name)
             outcome = provider.wait_for_action(action_id, self.settings.snapshot_creation_timeout,
                                                self.settings.action_poll_interval)
         except ProviderError as e:
@@ -895,6 +940,18 @@ class SnapshotManager:
         except ProviderError as e:
             logger.warning(f"Could not count snapshots: {e}")
         return result
+
+    def _create_snapshot(self, provider: CloudProvider, name: str) -> str:
+        """Start the snapshot. If the server is busy with another action, wait once and try again."""
+        try:
+            return provider.create_snapshot(name)
+        except ProviderError as e:
+            delay = self.settings.busy_retry_delay
+            if delay <= 0 or not provider.is_busy(e):
+                raise
+            logger.warning(f"Server is busy with another action ({e}), retrying in {delay:.0f}s")
+            time.sleep(delay)
+            return provider.create_snapshot(name)
 
     def run(self, dry_run: bool = False) -> List[ServerResult]:
         """Process all servers one after another. A failing server never stops the others."""

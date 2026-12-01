@@ -58,6 +58,8 @@ in its config, snapshots with the old name are no longer managed and have to be 
 
 If creating the snapshot fails or is not confirmed within `snapshot_creation_timeout`, no
 snapshots are deleted and the server counts as failed. The next run cleans up as usual.
+If the provider rejects the snapshot because another action is running on the server (e.g. a
+Hetzner backup), the script waits `busy_retry_delay` seconds (default 300) and tries once more.
 
 ## Installation
 
@@ -134,7 +136,7 @@ All options are documented in [`snapshots.config.sample`](snapshots.config.sampl
 | Section | Purpose |
 |---|---|
 | `[DIRECTORIES]`, `[FILES]` | Location of server configs, log file and lock file |
-| `[TIMING]` | Pause between servers, snapshot timeout (default 3600 s), poll interval |
+| `[TIMING]` | Pause between servers, snapshot timeout (default 3600 s), poll interval, wait before one retry when the server is busy (default 300 s) |
 | `[LOGGING]` | Log file on/off, level, rotation size |
 | `[TELEGRAM]` | Global Telegram credentials and message templates |
 | `[WEBHOOK]` | Global webhook URL and payload templates |
@@ -155,6 +157,7 @@ Usable in Telegram messages and in string values of webhook payloads:
 
 `{script}` `{provider}` `{server_name}` `{server_id}` `{snapshot_name}` `{total_snapshots}`
 `{snapshot_info}` `{status}` (`SUCCESS`/`FAILURE`) `{hostname}` `{timestamp}` `{error}`
+`{heartbeat}` (outcome of the per-server Uptime Kuma push, e.g. `` `up` reported ``)
 
 `{droplet_name}` and `{droplet_id}` still work for older templates.
 
@@ -187,6 +190,11 @@ URL in the server's JSON file:
 The push is sent right after that server's snapshot is done, with `status=up` and
 `msg=OK: web-1-20250101030012, 4 snapshots exist`, or `status=down` and `msg=FAILED: <reason>`.
 It works independently of `[HEARTBEAT]`, which keeps reporting the run as a whole.
+
+The push is sent before the Telegram message, and the message ends with the outcome, e.g.
+``Uptime Kuma: `up` reported`` or ``Uptime Kuma: push failed (`down` not delivered)``. Custom
+templates can place it themselves with `{heartbeat}`; then the extra line is left out. Servers
+without a heartbeat get no such line.
 
 - Give **every server its own push URL**. If two servers share one monitor, the second push
   overwrites the first, so a failed snapshot can show up as *Up*.

@@ -259,7 +259,9 @@ enter its URL in the server file:
 
 It reports `OK: web-1-20250101030012, 4 snapshots exist` or `FAILED: <reason>` for this server,
 right after its snapshot is done. The global monitor keeps reporting the run as a whole; the
-per-server push also works when `[HEARTBEAT]` is disabled.
+per-server push also works when `[HEARTBEAT]` is disabled. The Telegram message for the server
+then ends with ``Uptime Kuma: `up` reported`` (or ``push failed``), so you see right away whether
+the monitor got the result.
 
 - **One push URL per server.** Do not reuse a URL for a second server: the later push overwrites
   the earlier one, so a failed snapshot can be hidden behind an *Up* from the other server.
@@ -423,6 +425,7 @@ To go back to the previous version: `git checkout ORIG_HEAD` right after the pul
 | `HTTP 401` | Token wrong, revoked or expired; create a new one (step 4) |
 | `HTTP 404` when creating a snapshot | Wrong `id`, or the token belongs to another Hetzner project |
 | `not confirmed within 3600s` | Snapshot took longer than `snapshot_creation_timeout`. Nothing was deleted; raise the value. |
+| `Server is busy with another action ..., retrying in 300s` | Another action was running (Hetzner `409`/`423`, DigitalOcean `422` "pending event"), e.g. a provider backup. The script tries once more; if that fails too, move the timer or the provider's backup window apart. |
 | `Another instance is already running` | A run is still active: `systemctl status snapshots.service` |
 | `Files with credentials are readable by other users` | `chmod 600 snapshots.config configs/*.json` |
 | Uptime Kuma stays *Pending* | No push yet. Test with `curl` (step 8a) and check `[HEARTBEAT] enabled = true`. |
